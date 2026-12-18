@@ -1,5 +1,7 @@
 # AI Guard Proxy (v0.2.0)
 
+[![CI](https://github.com/damitradez-max/ai-guard-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/damitradez-max/ai-guard-proxy/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A lightweight **LLM proxy with prompt injection detection**.
 
 It sits in front of an LLM API and checks prompts for common prompt-injection
