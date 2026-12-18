@@ -1,0 +1,4 @@
+pytest>=8.0
+httpx>=0.27
+# Starlette's TestClient warns that httpx is deprecated in favour of httpx2.
+httpx2>=2.0
