@@ -1,0 +1,17 @@
+services:
+  ai-guard-proxy:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      LLM_ALLOWED_MODELS: ${LLM_ALLOWED_MODELS:-}
+      SYSTEM_PROMPT: ${SYSTEM_PROMPT:-}
+      PROXY_API_KEY: ${PROXY_API_KEY:-}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
+      MAX_PROMPT_LENGTH: ${MAX_PROMPT_LENGTH:-8000}
+    restart: unless-stopped

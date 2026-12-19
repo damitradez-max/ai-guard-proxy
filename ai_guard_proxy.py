@@ -1,9 +1,10 @@
 """
-AI Guard Proxy v0.3.0
+AI Guard Proxy v0.4.0
 ====================
 
 A lightweight LLM proxy with prompt-injection detection, optional live
-OpenAI-compatible model calls, output filtering, API-key auth, and rate limiting.
+OpenAI-compatible model calls, output filtering, API-key auth, rate limiting,
+a built-in web playground, and a drop-in /v1/chat/completions endpoint.
 
 Pipeline for every prompt:
 
@@ -14,7 +15,7 @@ Pipeline for every prompt:
       -> rule scan          (structured rules -> opaque IDs like "PI-001")
       -> base64 scan        (decode base64-looking tokens, scan the decoded text too)
       -> risk score         -> action: allow / flag / block
-      -> /chat only: mock LLM  OR  live {LLM_BASE_URL}/chat/completions
+      -> /chat and /v1/chat/completions: mock LLM  OR  live {LLM_BASE_URL}/chat/completions
       -> filter_output()    (redact leaked secrets / echoed SYSTEM_PROMPT)
       -> structured JSON log (no raw prompt text, no secrets, no raw newlines)
 
@@ -34,17 +35,19 @@ import re
 import threading
 import time
 import unicodedata
+import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Deque, Dict, List, Literal, Optional, Tuple
+from typing import Any, Deque, Dict, List, Literal, Optional, Tuple, Union
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 # ── Configuration (environment variables) ─────────────────────────
@@ -430,6 +433,38 @@ def detect_injection(prompt: str) -> DetectionResult:
     return DetectionResult(action=action, risk_score=score, matched_rules=matched)
 
 
+def inspect_prompt(prompt: str) -> DetectionResult:
+    """Inspect one prompt. Used by the OpenAI-compatible chat endpoint."""
+    return detect_injection(prompt)
+
+
+def _combine_detection_results(results: List[DetectionResult]) -> DetectionResult:
+    """Keep the strongest action, the highest score, and every matched rule ID."""
+    if not results:
+        return DetectionResult(action="allow", risk_score=0, matched_rules=[])
+    rank = {"allow": 0, "flag": 1, "block": 2}
+    action = "allow"
+    score = 0
+    matched: List[str] = []
+    for result in results:
+        score = max(score, result.risk_score)
+        if rank[result.action] > rank[action]:
+            action = result.action
+        for rule_id in result.matched_rules:
+            if rule_id not in matched:
+                matched.append(rule_id)
+    return DetectionResult(action=action, risk_score=score, matched_rules=matched)
+
+
+def inspect_user_prompts(prompts: List[str]) -> DetectionResult:
+    """Inspect each user message and the joined conversation text."""
+    texts = [text for text in prompts if text]
+    results = [inspect_prompt(text) for text in texts]
+    if len(texts) > 1:
+        results.append(inspect_prompt("\n".join(texts)))
+    return _combine_detection_results(results)
+
+
 # ── 3. Output filtering ───────────────────────────────────────────
 # Models sometimes echo secrets that appeared in context, tool results, or a
 # leaked system prompt. We redact those *before* the caller sees the text.
@@ -563,11 +598,241 @@ async def call_upstream_llm(prompt: str, model: str) -> str:
     return content
 
 
+def _openai_headers(action: str, risk_score: int, output_filtered: bool) -> Dict[str, str]:
+    return {
+        "X-AI-Guard-Action": action,
+        "X-AI-Guard-Risk-Score": str(risk_score),
+        "X-AI-Guard-Output-Filtered": "true" if output_filtered else "false",
+    }
+
+
+def openai_error_response(
+    status_code: int,
+    message: str,
+    err_type: str,
+    code: str,
+    headers: Optional[Dict[str, str]] = None,
+    **extra: Any,
+) -> JSONResponse:
+    """Return an OpenAI-style error body that SDK clients can parse."""
+    error: Dict[str, Any] = {"message": message, "type": err_type, "code": code}
+    error.update(extra)
+    return JSONResponse(status_code=status_code, content={"error": error}, headers=headers)
+
+
+def _http_exception_to_openai(exc: HTTPException) -> JSONResponse:
+    """Map FastAPI HTTPException details onto OpenAI-style error JSON."""
+    detail = exc.detail
+    extra: Dict[str, Any] = {}
+    if isinstance(detail, dict):
+        message = str(detail.get("error") or detail.get("message") or "Request failed")
+        if "risk_score" in detail:
+            extra["risk_score"] = detail["risk_score"]
+        if "matched_rules" in detail:
+            extra["matched_rules"] = detail["matched_rules"]
+        if "max_prompt_length" in detail:
+            extra["max_prompt_length"] = detail["max_prompt_length"]
+        if "prompt_length" in detail:
+            extra["prompt_length"] = detail["prompt_length"]
+        if "retry_after" in detail:
+            extra["retry_after"] = detail["retry_after"]
+        if "model" in detail:
+            extra["model"] = detail["model"]
+    else:
+        message = str(detail)
+
+    status = exc.status_code
+    if status == 401:
+        err_type, code = "invalid_request_error", "invalid_api_key"
+    elif status == 403:
+        err_type, code = "prompt_injection_blocked", "prompt_injection_blocked"
+    elif status == 413:
+        err_type, code = "invalid_request_error", "context_length_exceeded"
+    elif status == 429:
+        err_type, code = "rate_limit_error", "rate_limit_exceeded"
+    elif status == 400:
+        err_type, code = "invalid_request_error", "invalid_request"
+    elif status == 504:
+        err_type, code = "api_error", "upstream_timeout"
+    elif status == 502:
+        err_type, code = "api_error", "upstream_error"
+    else:
+        err_type, code = "invalid_request_error", "request_failed"
+
+    headers = dict(exc.headers) if exc.headers else None
+    return openai_error_response(status, message, err_type, code, headers=headers, **extra)
+
+
+def extract_message_text(content: Any) -> str:
+    """Return plain text from a string or OpenAI-style content-part list."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") in (None, "text") and item.get("text") is not None:
+                    parts.append(str(item.get("text") or ""))
+            else:
+                text = getattr(item, "text", None)
+                item_type = getattr(item, "type", "text")
+                if text is not None and item_type in (None, "text"):
+                    parts.append(str(text))
+        return "\n".join(parts)
+    return str(content)
+
+
+def _message_as_dict(message: "ChatMessage") -> dict:
+    payload = message.model_dump(exclude_none=True)
+    return payload
+
+
+def prepare_upstream_messages(messages: List[dict]) -> List[dict]:
+    """Preserve caller messages and prepend SYSTEM_PROMPT when none is present."""
+    prepared = [dict(message) for message in messages]
+    has_system = any(message.get("role") == "system" for message in prepared)
+    if SYSTEM_PROMPT and not has_system:
+        prepared.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+    return prepared
+
+
+def _estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def mock_chat_completion(prompt: str, model: str) -> dict:
+    """OpenAI-format mock used when LLM_API_KEY is unset."""
+    content = mock_llm_response(prompt)
+    prompt_tokens = _estimate_tokens(prompt)
+    completion_tokens = _estimate_tokens(content)
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+def _filter_completion_payload(data: dict) -> Tuple[dict, bool, List[str]]:
+    """Redact assistant text in an OpenAI chat.completion payload."""
+    filtered_payload = dict(data)
+    choices = []
+    matched: List[str] = []
+    was_filtered = False
+    for choice in data.get("choices") or []:
+        choice_copy = dict(choice) if isinstance(choice, dict) else {"message": {"content": ""}}
+        message = dict(choice_copy.get("message") or {})
+        content = message.get("content")
+        if isinstance(content, str) or content is None:
+            filtered_text, choice_filtered, rules = filter_output(content or "")
+            message["content"] = filtered_text
+            if choice_filtered:
+                was_filtered = True
+                for rule_id in rules:
+                    if rule_id not in matched:
+                        matched.append(rule_id)
+        elif isinstance(content, list):
+            new_parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in (None, "text"):
+                    filtered_text, part_filtered, rules = filter_output(str(part.get("text") or ""))
+                    part = dict(part)
+                    part["text"] = filtered_text
+                    if part_filtered:
+                        was_filtered = True
+                        for rule_id in rules:
+                            if rule_id not in matched:
+                                matched.append(rule_id)
+                new_parts.append(part)
+            message["content"] = new_parts
+        choice_copy["message"] = message
+        choices.append(choice_copy)
+    filtered_payload["choices"] = choices
+    filtered_payload.setdefault("object", "chat.completion")
+    return filtered_payload, was_filtered, matched
+
+
+async def call_upstream_chat_completions(payload: dict, model: str) -> dict:
+    """POST a full chat-completions payload and return the upstream JSON."""
+    url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    client_kwargs = {"timeout": httpx.Timeout(float(LLM_TIMEOUT_SECONDS))}
+    transport = getattr(app.state, "llm_transport", None)
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            response = await client.post(url, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.TimeoutException:
+        log_ops_event("upstream_timeout", "/v1/chat/completions", model=model)
+        raise _upstream_error(504, "Upstream LLM timed out") from None
+    except (httpx.HTTPError, ValueError, TypeError):
+        log_ops_event("upstream_error", "/v1/chat/completions", model=model)
+        raise _upstream_error(502, "Upstream LLM request failed") from None
+
+    if not isinstance(data, dict) or not data.get("choices"):
+        log_ops_event(
+            "upstream_error",
+            "/v1/chat/completions",
+            model=model,
+            reason="unexpected_response",
+        )
+        raise _upstream_error(502, "Upstream LLM returned an unexpected response") from None
+    return data
+
+
+def _load_playground_html() -> str:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playground.html")
+    with open(path, encoding="utf-8") as handle:
+        return handle.read().replace("{{VERSION}}", VERSION)
+
+
 # ── API models ────────────────────────────────────────────────────
 class PromptRequest(BaseModel):
     prompt: str
     user_id: Optional[str] = "anonymous"
     model: Optional[str] = "default"
+
+
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    role: str
+    content: Optional[Union[str, List[Any]]] = None
+
+
+class ChatCompletionsRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: Optional[str] = None
+    messages: List[ChatMessage]
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
+    stream: Optional[bool] = False
+    user: Optional[str] = None
 
 
 class GuardResponse(BaseModel):
@@ -685,22 +950,135 @@ async def chat_proxy(request: PromptRequest, http_request: Request):
     }
 
 
+@app.post("/v1/chat/completions")
+async def openai_chat_completions(request: ChatCompletionsRequest, http_request: Request):
+    """Drop-in OpenAI-compatible chat endpoint with the same guardrails as /chat."""
+    user_id = request.user or "anonymous"
+    try:
+        protect_endpoint(http_request, "/v1/chat/completions", user_id)
+    except HTTPException as exc:
+        return _http_exception_to_openai(exc)
+
+    if request.stream:
+        return openai_error_response(
+            400,
+            "Streaming is not supported yet.",
+            "invalid_request_error",
+            "unsupported_stream",
+        )
+
+    user_texts = [
+        extract_message_text(message.content)
+        for message in request.messages
+        if message.role == "user"
+    ]
+    combined_prompt = "\n".join(user_texts)
+    if any(len(text) > MAX_PROMPT_LENGTH for text in user_texts) or len(combined_prompt) > MAX_PROMPT_LENGTH:
+        log_event(
+            "rejected_too_long",
+            "/v1/chat/completions",
+            user_id,
+            combined_prompt,
+            [],
+            0,
+        )
+        return openai_error_response(
+            413,
+            "Prompt too long",
+            "invalid_request_error",
+            "context_length_exceeded",
+            max_prompt_length=MAX_PROMPT_LENGTH,
+            prompt_length=len(combined_prompt),
+        )
+
+    result = inspect_user_prompts(user_texts)
+    guard_headers = _openai_headers(result.action, result.risk_score, False)
+
+    if result.action == "block":
+        log_event(
+            "blocked",
+            "/v1/chat/completions",
+            user_id,
+            combined_prompt,
+            result.matched_rules,
+            result.risk_score,
+        )
+        return openai_error_response(
+            403,
+            "Potential prompt injection detected",
+            "prompt_injection_blocked",
+            "prompt_injection_blocked",
+            headers=guard_headers,
+            risk_score=result.risk_score,
+            matched_rules=result.matched_rules,
+        )
+
+    try:
+        upstream_model = enforce_model_allowlist(request.model)
+    except HTTPException as exc:
+        return _http_exception_to_openai(exc)
+
+    log_event(
+        "flagged" if result.action == "flag" else "allowed",
+        "/v1/chat/completions",
+        user_id,
+        combined_prompt,
+        result.matched_rules,
+        result.risk_score,
+    )
+
+    outbound_messages = prepare_upstream_messages(
+        [_message_as_dict(message) for message in request.messages]
+    )
+    last_user_prompt = user_texts[-1] if user_texts else combined_prompt
+
+    try:
+        if llm_enabled():
+            payload = request.model_dump(exclude_none=True)
+            payload.pop("stream", None)
+            payload["model"] = upstream_model
+            payload["messages"] = outbound_messages
+            raw_completion = await call_upstream_chat_completions(payload, upstream_model)
+            mode = "live"
+        else:
+            raw_completion = mock_chat_completion(last_user_prompt, upstream_model)
+            mode = "mock"
+    except HTTPException as exc:
+        return _http_exception_to_openai(exc)
+
+    filtered_completion, output_filtered, output_rules = _filter_completion_payload(raw_completion)
+    filtered_completion.setdefault("id", f"chatcmpl-{uuid.uuid4().hex}")
+    filtered_completion.setdefault("created", int(time.time()))
+    filtered_completion.setdefault("model", upstream_model)
+    filtered_completion.setdefault(
+        "usage",
+        {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    )
+
+    if output_filtered:
+        log_ops_event(
+            "output_filtered",
+            "/v1/chat/completions",
+            user_id=_safe_user_id(user_id),
+            output_rules=output_rules,
+            mode=mode,
+        )
+
+    return JSONResponse(
+        content=filtered_completion,
+        headers=_openai_headers(result.action, result.risk_score, output_filtered),
+    )
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "AI Guard Proxy", "version": VERSION}
 
 
-@app.get("/")
+@app.get("/", response_class=HTMLResponse)
 async def root():
-    return {
-        "message": "AI Guard Proxy is running",
-        "version": VERSION,
-        "endpoints": {
-            "POST /guard": "Check a prompt without calling an LLM",
-            "POST /chat": "Proxy that blocks suspicious prompts (403 when blocked)",
-            "GET /health": "Health check",
-        },
-    }
+    """Public playground. Intentionally skips PROXY_API_KEY and rate limiting."""
+    return HTMLResponse(content=_load_playground_html())
 
 
 if __name__ == "__main__":
