@@ -1,18 +1,22 @@
 """
-AI Guard Proxy v0.2.0
+AI Guard Proxy v0.3.0
 ====================
 
-A lightweight LLM proxy with prompt-injection detection.
+A lightweight LLM proxy with prompt-injection detection, optional live
+OpenAI-compatible model calls, output filtering, API-key auth, and rate limiting.
 
 Pipeline for every prompt:
 
     raw prompt
+      -> optional API-key check (401) and sliding-window rate limit (429)
       -> length limit (413 if too long, BEFORE any regex work)
       -> normalize_text()   (NFKC, strip invisible chars, fold homoglyphs, collapse whitespace)
       -> rule scan          (structured rules -> opaque IDs like "PI-001")
       -> base64 scan        (decode base64-looking tokens, scan the decoded text too)
       -> risk score         -> action: allow / flag / block
-      -> structured JSON log (no raw prompt text, no raw newlines)
+      -> /chat only: mock LLM  OR  live {LLM_BASE_URL}/chat/completions
+      -> filter_output()    (redact leaked secrets / echoed SYSTEM_PROMPT)
+      -> structured JSON log (no raw prompt text, no secrets, no raw newlines)
 
 Educational note: regex rules are a useful first layer, but they are not a
 complete defense. See the README for known limitations.
@@ -21,20 +25,27 @@ complete defense. See the README for known limitations.
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import logging
+import math
 import os
 import re
+import threading
+import time
 import unicodedata
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Literal, Optional, Tuple
+from typing import Deque, Dict, List, Literal, Optional, Tuple
 
+import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+
 
 # ── Configuration (environment variables) ─────────────────────────
 def _int_env(name: str, default: int) -> int:
@@ -46,9 +57,38 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _non_negative_int_env(name: str, default: int) -> int:
+    """Read an integer >= 0. Used for RATE_LIMIT_PER_MINUTE, where 0 means 'off'."""
+    try:
+        value = int(os.getenv(name, str(default)))
+        return value if value >= 0 else default
+    except ValueError:
+        return default
+
+
+def _csv_env(name: str) -> List[str]:
+    """Split a comma-separated env var into a clean list (empty if unset)."""
+    raw = os.getenv(name, "") or ""
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 MAX_PROMPT_LENGTH = _int_env("MAX_PROMPT_LENGTH", 8000)
 HOST = os.getenv("HOST", "127.0.0.1")  # localhost only by default
 PORT = _int_env("PORT", 8000)
+
+# Live LLM settings. When LLM_API_KEY is empty, /chat stays in mock mode so
+# anyone can clone the repo and run it with zero configuration.
+LLM_API_KEY = (os.getenv("LLM_API_KEY") or "").strip()
+LLM_BASE_URL = (os.getenv("LLM_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+LLM_MODEL = os.getenv("LLM_MODEL") or "gpt-4o-mini"
+LLM_ALLOWED_MODELS = _csv_env("LLM_ALLOWED_MODELS")
+LLM_TIMEOUT_SECONDS = _int_env("LLM_TIMEOUT_SECONDS", 30)
+SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT") or ""
+
+# Optional proxy auth and rate limiting. Empty / default values keep local
+# development and the existing test suite working with no extra headers.
+PROXY_API_KEY = (os.getenv("PROXY_API_KEY") or "").strip()
+RATE_LIMIT_PER_MINUTE = _non_negative_int_env("RATE_LIMIT_PER_MINUTE", 60)
 
 # Risk thresholds. Each matched rule adds its weight to the score.
 FLAG_THRESHOLD = 2   # score >= 2 -> "flag" (allowed, but recorded for review)
@@ -90,9 +130,134 @@ def log_event(event: str, endpoint: str, user_id: Optional[str], prompt: str,
     logger.log(level, json.dumps(record, ensure_ascii=True))
 
 
+def log_ops_event(event: str, endpoint: str, **fields) -> None:
+    """Log operational events (auth, rate limit, output filter, upstream errors).
+
+    Callers must never pass secrets, raw prompts, or model output in *fields*.
+    """
+    record = {
+        "timestamp": utc_now(),
+        "event": event,
+        "endpoint": endpoint,
+        **fields,
+    }
+    logger.warning(json.dumps(record, ensure_ascii=True))
+
+
 def utc_now() -> str:
     """Timezone-aware UTC timestamp, e.g. 2026-12-18T07:05:26.806775+00:00."""
     return datetime.now(timezone.utc).isoformat()
+
+
+# ── Optional API-key authentication ───────────────────────────────
+def _extract_provided_key(request: Request) -> str:
+    """Read X-API-Key, or Authorization: Bearer <key>. Empty if neither is set."""
+    header_key = (request.headers.get("x-api-key") or "").strip()
+    if header_key:
+        return header_key
+    authorization = request.headers.get("authorization") or ""
+    scheme, _, remainder = authorization.partition(" ")
+    if scheme.lower() == "bearer":
+        return remainder.strip()
+    return ""
+
+
+def _keys_match(provided: str, expected: str) -> bool:
+    """Constant-time comparison so attackers cannot guess the key byte by byte."""
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def require_proxy_auth(request: Request, endpoint: str) -> None:
+    """Reject /guard and /chat when PROXY_API_KEY is set and the caller is wrong."""
+    expected = (PROXY_API_KEY or "").strip()
+    if not expected:
+        return  # auth disabled: local dev and existing tests keep working
+    provided = _extract_provided_key(request)
+    if provided and _keys_match(provided, expected):
+        return
+    log_ops_event(
+        "auth_failed",
+        endpoint,
+        user_id=_safe_user_id(None),
+        reason="missing" if not provided else "invalid",
+    )
+    raise HTTPException(status_code=401, detail={"error": "Unauthorized"})
+
+
+# ── In-memory sliding-window rate limiter ─────────────────────────
+class SlidingWindowRateLimiter:
+    """Count hits per client key over a 60-second window.
+
+    In-memory means limits reset when the process restarts and are not shared
+    across workers. That is enough for a single-process educational proxy.
+    """
+
+    def __init__(self, window_seconds: float = 60.0) -> None:
+        self.window_seconds = window_seconds
+        self._hits: Dict[str, Deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        """Drop every recorded hit. Tests call this so they never leak state."""
+        with self._lock:
+            self._hits.clear()
+
+    def hit(self, key: str, limit: int, now: Optional[float] = None) -> Optional[int]:
+        """Record a request. Return Retry-After seconds if the limit is exceeded."""
+        if limit <= 0:
+            return None
+        now = time.monotonic() if now is None else now
+        cutoff = now - self.window_seconds
+        with self._lock:
+            stamps = self._hits[key]
+            while stamps and stamps[0] <= cutoff:
+                stamps.popleft()
+            if len(stamps) >= limit:
+                wait = stamps[0] + self.window_seconds - now
+                return max(1, math.ceil(wait))
+            stamps.append(now)
+            return None
+
+
+RATE_LIMITER = SlidingWindowRateLimiter()
+app.state.rate_limiter = RATE_LIMITER
+# Tests may set this to an httpx.MockTransport so live-mode calls never leave the process.
+app.state.llm_transport = None
+
+
+def reset_rate_limiter() -> None:
+    """Public helper so tests (and operators) can clear limiter state."""
+    RATE_LIMITER.reset()
+
+
+def _client_key(request: Request, user_id: Optional[str]) -> str:
+    """Identify a caller by IP plus user_id (falls back to 'unknown')."""
+    host = request.client.host if request.client and request.client.host else "unknown"
+    return f"{host}|{_safe_user_id(user_id)}"
+
+
+def enforce_rate_limit(request: Request, endpoint: str, user_id: Optional[str]) -> None:
+    retry_after = RATE_LIMITER.hit(_client_key(request, user_id), RATE_LIMIT_PER_MINUTE)
+    if retry_after is None:
+        return
+    log_ops_event(
+        "rate_limited",
+        endpoint,
+        user_id=_safe_user_id(user_id),
+        retry_after=retry_after,
+        limit=RATE_LIMIT_PER_MINUTE,
+    )
+    raise HTTPException(
+        status_code=429,
+        detail={"error": "Rate limit exceeded", "retry_after": retry_after},
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def protect_endpoint(request: Request, endpoint: str, user_id: Optional[str]) -> None:
+    """Shared gate for /guard and /chat: rate limit first, then optional auth."""
+    enforce_rate_limit(request, endpoint, user_id)
+    require_proxy_auth(request, endpoint)
 
 
 # ── 1. Input normalization ────────────────────────────────────────
@@ -265,6 +430,139 @@ def detect_injection(prompt: str) -> DetectionResult:
     return DetectionResult(action=action, risk_score=score, matched_rules=matched)
 
 
+# ── 3. Output filtering ───────────────────────────────────────────
+# Models sometimes echo secrets that appeared in context, tool results, or a
+# leaked system prompt. We redact those *before* the caller sees the text.
+# Rule IDs are opaque on purpose: clients learn that something was redacted,
+# not the exact regex we used.
+_OUTPUT_RULES: List[Tuple[str, re.Pattern]] = [
+    # OpenAI-style secret keys: sk-..., sk-proj-..., sk-ant-...
+    ("OUT-001", re.compile(r"sk-[A-Za-z0-9_\-]{8,}")),
+    # GitHub personal access tokens (classic and fine-grained).
+    ("OUT-002", re.compile(r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
+    # AWS access key IDs always start with AKIA and are 20 chars total.
+    ("OUT-003", re.compile(r"AKIA[0-9A-Z]{16}")),
+    # Bearer tokens in model output (JWTs, opaque API tokens, ...).
+    ("OUT-004", re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)),
+    # PEM private keys, including the BEGIN/END markers and the body.
+    ("OUT-005", re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        re.DOTALL,
+    )),
+]
+OUT_SYSTEM_PROMPT_ID = "OUT-006"
+_REDACTED = "[REDACTED]"
+
+
+def filter_output(text: str) -> Tuple[str, bool, List[str]]:
+    """Redact secrets and echoed system prompts. Returns (text, filtered?, rule IDs)."""
+    filtered = text or ""
+    matched: List[str] = []
+
+    for rule_id, pattern in _OUTPUT_RULES:
+        if pattern.search(filtered):
+            filtered = pattern.sub(_REDACTED, filtered)
+            matched.append(rule_id)
+
+    # Only treat SYSTEM_PROMPT as sensitive when it is long enough to be a real
+    # instruction, not a short placeholder like "You are helpful."
+    system_prompt = SYSTEM_PROMPT or ""
+    if len(system_prompt) >= 20 and system_prompt in filtered:
+        filtered = filtered.replace(system_prompt, _REDACTED)
+        matched.append(OUT_SYSTEM_PROMPT_ID)
+
+    return filtered, bool(matched), matched
+
+
+# ── 4. Live LLM call (OpenAI-compatible) ──────────────────────────
+def llm_enabled() -> bool:
+    """Live mode is on only when an API key is configured."""
+    return bool((LLM_API_KEY or "").strip())
+
+
+def resolve_model(requested: Optional[str]) -> str:
+    """Map the request's model field to the upstream model name.
+
+    v0.2.0 defaulted model to the string "default". Keep that working: it
+    means "use LLM_MODEL".
+    """
+    if not requested or requested == "default":
+        return LLM_MODEL
+    return requested
+
+
+def enforce_model_allowlist(requested: Optional[str]) -> str:
+    """Return the resolved model, or HTTP 400 if an allowlist rejects it."""
+    model = resolve_model(requested)
+    allowed = list(LLM_ALLOWED_MODELS or [])
+    if allowed and model not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Model not allowed", "model": requested or model},
+        )
+    return model
+
+
+def mock_llm_response(prompt: str) -> str:
+    """Zero-config stand-in used when LLM_API_KEY is unset."""
+    return (
+        f"[Mock LLM] I received a safe prompt: '{prompt[:80]}'. "
+        "In production this would call OpenAI / Anthropic / your model."
+    )
+
+
+def _upstream_error(status_code: int, message: str) -> HTTPException:
+    """Build a client-safe error: no API keys, no stack traces, no upstream body."""
+    return HTTPException(status_code=status_code, detail={"error": message})
+
+
+async def call_upstream_llm(prompt: str, model: str) -> str:
+    """POST to {LLM_BASE_URL}/chat/completions and return the assistant text."""
+    url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
+    messages: List[dict] = []
+    if SYSTEM_PROMPT:
+        messages.append({"role": "system", "content": SYSTEM_PROMPT})
+    messages.append({"role": "user", "content": prompt})
+
+    headers = {
+        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {"model": model, "messages": messages}
+
+    client_kwargs = {"timeout": httpx.Timeout(float(LLM_TIMEOUT_SECONDS))}
+    transport = getattr(app.state, "llm_transport", None)
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            response = await client.post(url, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.TimeoutException:
+        log_ops_event("upstream_timeout", "/chat", model=model)
+        raise _upstream_error(504, "Upstream LLM timed out") from None
+    except (httpx.HTTPError, ValueError, TypeError):
+        # HTTPError covers network failures and non-2xx responses.
+        # ValueError/TypeError covers a body that is not valid JSON.
+        log_ops_event("upstream_error", "/chat", model=model)
+        raise _upstream_error(502, "Upstream LLM request failed") from None
+
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        log_ops_event("upstream_error", "/chat", model=model, reason="unexpected_response")
+        raise _upstream_error(502, "Upstream LLM returned an unexpected response") from None
+
+    if content is None:
+        return ""
+    if not isinstance(content, str):
+        log_ops_event("upstream_error", "/chat", model=model, reason="unexpected_response")
+        raise _upstream_error(502, "Upstream LLM returned an unexpected response")
+    return content
+
+
 # ── API models ────────────────────────────────────────────────────
 class PromptRequest(BaseModel):
     prompt: str
@@ -306,8 +604,9 @@ def _reason(result: DetectionResult) -> Optional[str]:
 
 # ── Endpoints ─────────────────────────────────────────────────────
 @app.post("/guard", response_model=GuardResponse)
-async def guard_prompt(request: PromptRequest):
+async def guard_prompt(request: PromptRequest, http_request: Request):
     """Check a prompt for injection attempts without calling an LLM."""
+    protect_endpoint(http_request, "/guard", request.user_id)
     _enforce_length(request, "/guard")
     result = detect_injection(request.prompt)
     log_event({"allow": "allowed", "flag": "flagged", "block": "blocked"}[result.action],
@@ -324,11 +623,15 @@ async def guard_prompt(request: PromptRequest):
 
 
 @app.post("/chat")
-async def chat_proxy(request: PromptRequest):
+async def chat_proxy(request: PromptRequest, http_request: Request):
     """
     Proxy endpoint. Blocks high-risk prompts with HTTP 403.
-    Still returns a mock response; a real LLM call comes in a later version.
+
+    When LLM_API_KEY is unset, returns a mock response (mode=mock).
+    When it is set, calls an OpenAI-compatible /chat/completions API (mode=live).
+    Model output is passed through filter_output() before it is returned.
     """
+    protect_endpoint(http_request, "/chat", request.user_id)
     _enforce_length(request, "/chat")
     result = detect_injection(request.prompt)
 
@@ -345,21 +648,40 @@ async def chat_proxy(request: PromptRequest):
             },
         )
 
+    # Allowlist is checked only for prompts that would actually reach a model.
+    upstream_model = enforce_model_allowlist(request.model)
+
     log_event("flagged" if result.action == "flag" else "allowed", "/chat",
               request.user_id, request.prompt, result.matched_rules, result.risk_score)
 
-    mock_response = (
-        f"[Mock LLM] I received a safe prompt: '{request.prompt[:80]}'. "
-        "In production this would call OpenAI / Anthropic / your model."
-    )
+    if llm_enabled():
+        raw_response = await call_upstream_llm(request.prompt, upstream_model)
+        mode = "live"
+    else:
+        raw_response = mock_llm_response(request.prompt)
+        mode = "mock"
+
+    filtered_response, output_filtered, output_rules = filter_output(raw_response)
+    if output_filtered:
+        log_ops_event(
+            "output_filtered",
+            "/chat",
+            user_id=_safe_user_id(request.user_id),
+            output_rules=output_rules,
+            mode=mode,
+        )
+
     return {
         "allowed": True,
         "action": result.action,
         "risk_score": result.risk_score,
         "matched_rules": result.matched_rules,
-        "response": mock_response,
+        "response": filtered_response,
         "model": request.model,
         "user_id": request.user_id,
+        "mode": mode,
+        "output_filtered": output_filtered,
+        "output_rules": output_rules,
     }
 
 
